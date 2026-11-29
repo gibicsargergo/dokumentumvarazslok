@@ -1,7 +1,10 @@
 import sqlite3
-from filestore.config import STORAGE_DIR, DB_NAME
 import uuid
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from datetime import datetime
+
+from filestore.config import STORAGE_DIR, DB_NAME
 from .models import User, Session, Role
 
 DB_PATH = STORAGE_DIR / DB_NAME
@@ -25,11 +28,24 @@ CREATE TABLE IF NOT EXISTS sessions (
 """
 
 
+@contextmanager
+def _connect() -> Generator[sqlite3.Connection, None, None]:
+    """Short-lived connection: commits on success, rolls back on error, always closes.
+
+    ``with sqlite3.connect(...)`` alone only manages the transaction and leaves
+    the connection open, so it is wrapped in :func:`contextlib.closing`.
+    """
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        with conn:
+            yield conn
+
+
 def initialize_auth_db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-    with sqlite3.connect(DB_PATH) as conn:
-        conn.execute("PRAGMA foreign_keys = ON")
+    with _connect() as conn:
         conn.executescript(_SCHEMA)
 
 
@@ -41,7 +57,7 @@ class AuthStore:
         user_id = uuid.uuid4().hex
         email = email.strip().lower()
 
-        with sqlite3.connect(DB_PATH) as conn:
+        with _connect() as conn:
             conn.execute(
                 """
                 INSERT INTO users (id, email, password_hash, role)
@@ -60,8 +76,7 @@ class AuthStore:
     def get_user_by_email(self, email: str) -> User | None:
         email = email.strip().lower()
 
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.row_factory = sqlite3.Row
+        with _connect() as conn:
             row = conn.execute(
                 "SELECT * FROM users WHERE email = ?",
                 (email,),
@@ -73,8 +88,7 @@ class AuthStore:
         return User(**row)
 
     def get_user_by_id(self, user_id: str) -> User | None:
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.row_factory = sqlite3.Row
+        with _connect() as conn:
             row = conn.execute(
                 "SELECT * FROM users WHERE id = ?",
                 (user_id,),
@@ -91,8 +105,7 @@ class AuthStore:
         user_id: str,
         expires_at: datetime,
     ) -> Session:
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.execute("PRAGMA foreign_keys = ON")
+        with _connect() as conn:
             conn.execute(
                 """
                 INSERT INTO sessions (
@@ -110,8 +123,7 @@ class AuthStore:
         )
 
     def get_session(self, token_hash: str) -> Session | None:
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.row_factory = sqlite3.Row
+        with _connect() as conn:
             row = conn.execute(
                 "SELECT * FROM sessions WHERE token_hash = ?",
                 (token_hash,),
@@ -127,7 +139,7 @@ class AuthStore:
         )
 
     def delete_session(self, token_hash: str) -> None:
-        with sqlite3.connect(DB_PATH) as conn:
+        with _connect() as conn:
             conn.execute(
                 "DELETE FROM sessions WHERE token_hash = ?",
                 (token_hash,),
@@ -137,7 +149,7 @@ class AuthStore:
         if role not in ("user", "admin"):
             raise ValueError("Invalid role")
 
-        with sqlite3.connect(DB_PATH) as conn:
+        with _connect() as conn:
             cursor = conn.execute(
                 "UPDATE users SET role = ? WHERE id = ?",
                 (role, user_id),

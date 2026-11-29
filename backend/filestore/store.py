@@ -4,7 +4,7 @@ import os
 import shutil
 import sqlite3
 import uuid
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS files (
     uploaded_at       TEXT NOT NULL,
     size              INTEGER NOT NULL,
     is_private        INTEGER NOT NULL DEFAULT 0 CHECK (is_private IN (0, 1)),
-    index_id          TEXT
+    index_id          TEXT,
+    chunk_count       INTEGER NOT NULL DEFAULT 0
 );
 CREATE TRIGGER IF NOT EXISTS files_uploader_id_immutable
 BEFORE UPDATE OF uploader_id ON files
@@ -47,7 +48,12 @@ CREATE INDEX IF NOT EXISTS idx_files_index_id ON files(index_id);
 
 _COLUMNS = (
     "id, name, original_filename, extension, category, uploader_id, uploaded_at, size,"
-    " is_private, index_id"
+    " is_private, index_id, chunk_count"
+)
+
+# Columns added after the first release: (name, definition) for ALTER TABLE.
+_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("chunk_count", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -100,6 +106,16 @@ class FileStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(_SCHEMA)
+            self._migrate(conn)
+
+    # -- schema ----------------------------------------------------------
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Add columns that databases created by older versions lack."""
+        existing = {str(r["name"]) for r in conn.execute("PRAGMA table_info(files)")}
+        for column, definition in _MIGRATIONS:
+            if column not in existing:
+                conn.execute(f"ALTER TABLE files ADD COLUMN {column} {definition}")
 
     # -- internals -------------------------------------------------------
     @contextmanager
@@ -146,6 +162,7 @@ class FileStore:
             path=self._blob_path(file_id, extension),
             is_private=bool(row["is_private"]),
             index_id=None if row["index_id"] is None else str(row["index_id"]),
+            chunk_count=int(row["chunk_count"]),
         )
 
     def _get_where(
@@ -237,7 +254,7 @@ class FileStore:
         try:
             with self._connect() as conn:
                 conn.execute(
-                    f"INSERT INTO files ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                    f"INSERT INTO files ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)",
                     (
                         file_id,
                         (name or "").strip() or filename,
@@ -300,11 +317,16 @@ class FileStore:
         assert stored is not None
         return stored
 
-    def set_index_id(self, file_id: str, index_id: str) -> None:
-        """Link a file to its search-index entry (system bookkeeping after indexing)."""
+    def set_index_id(self, file_id: str, index_id: str, chunk_count: int = 0) -> None:
+        """Link a file to its search-index entry (system bookkeeping after indexing).
+
+        *chunk_count* is stored alongside, so listing files never has to scan
+        the index just to count chunks.
+        """
         with self._connect() as conn:
             cur = conn.execute(
-                "UPDATE files SET index_id = ? WHERE id = ?", (index_id, file_id)
+                "UPDATE files SET index_id = ?, chunk_count = ? WHERE id = ?",
+                (index_id, int(chunk_count), file_id),
             )
             if cur.rowcount == 0:
                 raise FileStoreError(f"no file with id '{file_id}'")
@@ -312,7 +334,32 @@ class FileStore:
     def clear_index_id(self, file_id: str) -> None:
         """Unlink a file from the search index (e.g. after it was re-indexed away)."""
         with self._connect() as conn:
-            conn.execute("UPDATE files SET index_id = NULL WHERE id = ?", (file_id,))
+            conn.execute(
+                "UPDATE files SET index_id = NULL, chunk_count = 0 WHERE id = ?", (file_id,)
+            )
+
+    def backfill_chunk_counts(self, count_chunks: Callable[[], dict[str, int]]) -> int:
+        """Fill ``chunk_count`` for indexed files still at 0.
+
+        One-off for files indexed before the column existed. *count_chunks*
+        returns ``{index_id: chunks}``; it scans the whole index, so it is
+        only called when such files exist. Returns how many rows were updated.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, index_id FROM files"
+                " WHERE index_id IS NOT NULL AND chunk_count = 0"
+            ).fetchall()
+            if not rows:
+                return 0
+            counts = count_chunks()
+            updates = [
+                (counts[str(r["index_id"])], str(r["id"]))
+                for r in rows
+                if counts.get(str(r["index_id"]))
+            ]
+            conn.executemany("UPDATE files SET chunk_count = ? WHERE id = ?", updates)
+        return len(updates)
 
     def delete(self, file_id: str, *, actor: Actor) -> bool:
         """Remove the metadata row (labels cascade) and the blob on behalf of *actor*.

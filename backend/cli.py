@@ -87,7 +87,7 @@ def _upload_one(
         print(f"  ~ stored {target.name} (id={stored.id[:8]}) but indexing failed: {exc}")
         return
     if result["chunks"]:
-        files.set_index_id(stored.id, result["id"])
+        files.set_index_id(stored.id, result["id"], result["chunks"])
     print(f"  + added {target.name}: id={stored.id[:8]} chunks={result['chunks']}")
 
 
@@ -96,9 +96,8 @@ def cmd_list(kb: KnowledgeBase, files: FileStore) -> None:
     if not stored:
         print("  (no documents stored yet)")
         return
-    chunks = {d["id"]: d["chunks"] for d in kb.list_documents()}
     for i, f in enumerate(stored, 1):
-        n = chunks.get(f.index_id, 0) if f.index_id else 0
+        n = f.chunk_count if f.index_id else 0
         print(f"[{i}] {f.id[:8]}  {f.name}   (chunks={n})")
         bits = [
             f"uploaded={f.uploaded_at:%Y-%m-%d %H:%M}",

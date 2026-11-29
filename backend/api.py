@@ -21,6 +21,7 @@ from fastapi import (
     status
 )
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, EmailStr
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -64,6 +65,8 @@ class LoginResponse(BaseModel):
     user: UserResponse
       
 files = FileStore()
+# A chunk_count oszlop előtt indexelt fájlok chunk-számának egyszeri pótlása.
+files.backfill_chunk_counts(lambda: {d["id"]: d["chunks"] for d in kb.list_documents()})
 
 def file_response(stored: StoredFile) -> dict[str, Any]:
     '''A tárolt fájl metaadatai a kliens számára (a szerveroldali útvonal nélkül).'''
@@ -317,7 +320,7 @@ def add_document(
         }
 
     if result["chunks"]:
-        files.set_index_id(stored.id, result["id"])
+        files.set_index_id(stored.id, result["id"], result["chunks"])
         stored = files.get(stored.id) or stored
     return {
         "status": "success",
@@ -460,9 +463,10 @@ def list_documents(current_user: User = Depends(get_current_user)):
         Eltárolt dokumentumok kilistázása a FileStore alapján (feltöltési dátummal és feltöltővel).
         Felhasználó: publikus + saját dokumentumok; adminisztrátor: az összes.
         Az indexelésben elbukott fájlok is szerepelnek (0 chunkkal).
+        A chunk-szám a FileStore-ból jön (indexeléskor mentve), így a lista
+        nem kérdezi le a vektoradatbázis összes chunkját.
     '''
     actor = Actor(user_id=current_user.id, role=current_user.role)
-    chunk_counts = {d["id"]: d["chunks"] for d in kb.list_documents()}
     emails: dict[str, Optional[str]] = {}
 
     out: list[DocumentResponse] = []
@@ -475,7 +479,7 @@ def list_documents(current_user: User = Depends(get_current_user)):
             title=stored.name,
             category=stored.category,
             tags=list(stored.labels),
-            chunks=chunk_counts.get(stored.index_id, 0) if stored.index_id else 0,
+            chunks=stored.chunk_count if stored.index_id else 0,
             filename=stored.original_filename,
             uploaded_at=stored.uploaded_at.isoformat(),
             uploader_id=stored.uploader_id,
@@ -535,7 +539,7 @@ async def websocket_chat(websocket: WebSocket):
     await websocket.accept()
 
     token = websocket.query_params.get("token") or websocket.cookies.get("session_token")
-    user = auth_service.get_current_user(token) if token else None
+    user = await run_in_threadpool(auth_service.get_current_user, token) if token else None
     if user is None:
         await websocket.send_text(json.dumps({"type": "error", "message": "Bejelentkezés szükséges."}))
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
@@ -559,14 +563,19 @@ async def websocket_chat(websocket: WebSocket):
             query_id: Optional[int] = None
             answer_parts: list[str] = []
             try:
-                # Keresés a felhasználó jogosultsági szintjével
-                hits = kb.search(
-                    query=user_query,
-                    viewer_id=viewer_id,
-                    see_all=see_all,
-                )
-                attach_file_ids(hits)
-                query_id = log_query(viewer_id, "chat", user_query, hits)
+                # A keresés (embedding, ChromaDB) és az SQLite hívások szinkronok
+                # és CPU/IO igényesek: szálkészletben futnak, hogy ne állítsák
+                # meg az eseményhurkot, és közben a többi kérés is kiszolgálható.
+                def retrieve() -> tuple[list[dict[str, Any]], Optional[int]]:
+                    found = kb.search(
+                        query=user_query,
+                        viewer_id=viewer_id,
+                        see_all=see_all,
+                    )
+                    attach_file_ids(found)
+                    return found, log_query(viewer_id, "chat", user_query, found)
+
+                hits, query_id = await run_in_threadpool(retrieve)
 
                 # Felhasznált források elküldése a kliensnek
                 sources_payload = {
@@ -588,13 +597,19 @@ async def websocket_chat(websocket: WebSocket):
                     stream_payload = { "type": "token", "content": token }
                     await websocket.send_text(json.dumps(stream_payload))
                 await websocket.send_text(json.dumps({"type": "end"}))
-                record_answer(query_id, answer="".join(answer_parts))
+                await run_in_threadpool(record_answer, query_id, answer="".join(answer_parts))
 
             except WebSocketDisconnect:
-                record_answer(query_id, answer="".join(answer_parts) or None, error="client disconnected")
+                await run_in_threadpool(
+                    record_answer, query_id,
+                    answer="".join(answer_parts) or None, error="client disconnected",
+                )
                 raise
             except Exception as err:
-                record_answer(query_id, answer="".join(answer_parts) or None, error=str(err))
+                await run_in_threadpool(
+                    record_answer, query_id,
+                    answer="".join(answer_parts) or None, error=str(err),
+                )
                 # Ha belső hiba történik nem szakítjuk meg a Websocketet
                 await websocket.send_text(json.dumps({"type": "error", "message": str(err)}))
     except WebSocketDisconnect:
