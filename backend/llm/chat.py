@@ -15,9 +15,15 @@ client = AsyncOpenAI(
     base_url=OPENAI_BASE_URL if OPENAI_BASE_URL else None
 )
 
+# Fix válasz, ha a keresés nem talált releváns dokumentumrészt.
+NO_CONTEXT_ANSWER = "Nem találtam a kérdéshez kapcsolódó információt a tudásbázis dokumentumaiban."
+
 SYSTEM_PROMPT_TEMPLATE = (
-    "Szigorúan csak a megadott kontextusból válaszolj a felhasználó kérdésére!"
-    "Ha a kontextus nem tartalmaz elég információt a válaszhoz, egyértelműen jelezd, hogy nem tudod a választ.\n\n"
+    "Egy dokumentum-tudásbázis asszisztense vagy. "
+    "Kizárólag az alábbi kontextusban szereplő információkból válaszolj a felhasználó kérdésére, "
+    "a saját általános tudásodat ne használd. "
+    "Ha a kontextus nem tartalmazza a válaszhoz szükséges információt, "
+    "ne találgass, hanem pontosan ezt válaszold: \"" + NO_CONTEXT_ANSWER + "\"\n\n"
     "Kontextus:\n{context}"
 )
 
@@ -31,7 +37,15 @@ def build_context_string(hits: List[Dict[str, Any]]) -> str:
     return "\n\n".join(context_blocks)
 
 async def stream_rag_response(query: str, hits: List[Dict[str, Any]]) -> AsyncGenerator[str, None]:
-    '''Lefuttatja az LLM hívást és tokenenként adja vissza a választ.'''
+    '''Lefuttatja az LLM hívást és tokenenként adja vissza a választ.
+
+    Ha nincs egyetlen találat sem, az LLM hívása nélkül a fix
+    :data:`NO_CONTEXT_ANSWER` választ adja vissza.
+    '''
+    if not hits:
+        yield NO_CONTEXT_ANSWER
+        return
+
     context_str = build_context_string(hits)
     system_content = SYSTEM_PROMPT_TEMPLATE.format(context=context_str)
 
