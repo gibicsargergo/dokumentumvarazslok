@@ -16,12 +16,16 @@ export type SearchHit = {
   source: string;
   filename: string;
   doc_id: string;
+  // FileStore id for downloading the original file; null if the chunk is not
+  // linked to a stored file.
+  file_id: string | null;
 };
 
 export type ChatSource = {
   title: string;
   page: number | null;
   doc_id: string;
+  file_id: string | null;
   score: number;
 };
 

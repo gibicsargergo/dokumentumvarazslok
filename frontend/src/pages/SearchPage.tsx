@@ -1,11 +1,27 @@
 import { useState } from 'react'
 import ToggleSwitch, { type Option } from '../components/ToggleSwitch'
 import { runSearch, type SearchMode, type SearchPromptResult } from '../lib/searchPrompt'
+import { downloadUrl } from '../lib/documents'
 
 const MODES: Option[] = [
   { value: 'search', label: 'Search' },
   { value: 'chat', label: 'Chat' },
 ];
+
+// A document title that downloads the original file when it is linked to one.
+function DocumentTitle({ title, fileId }: { title: string; fileId: string | null }) {
+  if (!fileId) return <>{title}</>;
+  return (
+    <a
+      href={downloadUrl(fileId)}
+      download
+      title="Download file"
+      className="underline underline-offset-2 hover:text-emphasis"
+    >
+      {title}
+    </a>
+  );
+}
 
 export default function SearchPage() {
   const [mode, setMode] = useState<SearchMode>('search');
@@ -86,7 +102,9 @@ export default function SearchPage() {
               {result.hits.map((hit, i) => (
                 <li key={`${hit.doc_id}-${i}`} className="rounded-lg border border-line bg-surface p-4">
                   <div className="flex items-baseline justify-between gap-3">
-                    <h2 className="font-medium text-ink">{hit.title}</h2>
+                    <h2 className="font-medium text-ink">
+                      <DocumentTitle title={hit.title} fileId={hit.file_id} />
+                    </h2>
                     <span className="shrink-0 text-sm text-subtle">{hit.score.toFixed(3)}</span>
                   </div>
                   <p className="mt-1 text-xs text-subtle">
@@ -109,7 +127,7 @@ export default function SearchPage() {
                 <li className="text-xs uppercase tracking-wide text-subtle">Sources</li>
                 {result.sources.map((source, i) => (
                   <li key={`${source.doc_id}-${i}`} className="text-sm text-subtle">
-                    {source.title}
+                    <DocumentTitle title={source.title} fileId={source.file_id} />
                     {source.page != null ? ` · page ${source.page}` : ''} · {source.score.toFixed(3)}
                   </li>
                 ))}
