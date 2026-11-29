@@ -15,6 +15,12 @@ from filestore.permissions import Actor
 
 SESSION_DURATION = timedelta(days=1)
 EMAIL_REGEX = r"^[\w\-\.]+@([\w-]+\.)+[\w-]{2,}$"
+MAX_EMAIL_LENGTH = 254
+MIN_PASSWORD_LENGTH = 8
+MAX_PASSWORD_LENGTH = 128
+
+# Verified against when the e-mail is unknown, to equalize login timing.
+_DUMMY_HASH = hash_password("timing-equalizer-not-a-real-password")
 
 class EmailAlreadyExistsError(ValueError):
     pass
@@ -29,12 +35,21 @@ class AuthService:
     def register(self, email: str, password: str) -> User:
         email = email.strip().lower()
 
-        if not email or not re.match(EMAIL_REGEX, email):
+        if (
+            not email
+            or len(email) > MAX_EMAIL_LENGTH
+            or not re.match(EMAIL_REGEX, email)
+        ):
             raise ValueError("Invalid email address")
 
-        if len(password) < 8:
+        if len(password) < MIN_PASSWORD_LENGTH:
             raise ValueError(
-                "Password must be at least 8 characters long"
+                f"Password must be at least {MIN_PASSWORD_LENGTH} characters long"
+            )
+
+        if len(password) > MAX_PASSWORD_LENGTH:
+            raise ValueError(
+                f"Password must be at most {MAX_PASSWORD_LENGTH} characters long"
             )
 
         if self.store.get_user_by_email(email) is not None:
@@ -54,9 +69,19 @@ class AuthService:
     def login(self, email: str, password: str) -> User:
         email = email.strip().lower()
 
+        if len(password) > MAX_PASSWORD_LENGTH:
+            # No account can have such a password; skip the costly hash.
+            raise InvalidCredentialsError("Invalid email or password")
+
         user = self.store.get_user_by_email(email)
 
-        if user is None or not verify_password(password, user.password_hash):
+        if user is None:
+            # Hash anyway so an unknown e-mail takes as long as a wrong password
+            # (otherwise response timing reveals which addresses are registered).
+            verify_password(password, _DUMMY_HASH)
+            raise InvalidCredentialsError("Invalid email or password")
+
+        if not verify_password(password, user.password_hash):
             raise InvalidCredentialsError(
                 "Invalid email or password"
             )
@@ -67,8 +92,11 @@ class AuthService:
         token = generate_session_token()
         token_hash = hash_session_token(token)
 
-        expires_at = datetime.now(timezone.utc) + SESSION_DURATION
+        now = datetime.now(timezone.utc)
+        expires_at = now + SESSION_DURATION
 
+        # Housekeeping: sessions that were never logged out would otherwise stay forever.
+        self.store.delete_expired_sessions(now)
         self.store.create_session(
             token_hash=token_hash,
             user_id=user.id,
