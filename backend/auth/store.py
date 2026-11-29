@@ -147,8 +147,7 @@ class AuthStore:
 
     def delete_expired_sessions(self, now: datetime) -> int:
         """Remove every session that expired before *now*; returns how many."""
-        with sqlite3.connect(DB_PATH) as conn:
-            conn.row_factory = sqlite3.Row
+        with _connect() as conn:
             expired = [
                 (row["token_hash"],)
                 for row in conn.execute(
