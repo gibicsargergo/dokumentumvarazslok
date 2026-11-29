@@ -46,41 +46,68 @@ class TextDocument(DocumentFile):
         return [Block(text=text)] if text.strip() else []
 
 
+_ocr_reader: Any = None  # easyocr.Reader instance (no type stubs shipped)
+_ocr_lock = threading.Lock()
+
+
+def _get_ocr_reader() -> Any:
+    """Lazily load the shared EasyOCR engine (hu + en), once even under concurrency."""
+    global _ocr_reader
+    if _ocr_reader is None:
+        with _ocr_lock:
+            if _ocr_reader is None:
+                import easyocr
+
+                print("[ocr] loading EasyOCR models (hu+en) ...")
+                _ocr_reader = easyocr.Reader(["hu", "en"], gpu=(EMBEDDING_DEVICE == "cuda"))
+                print("[ocr] ready.")
+    return _ocr_reader
+
+
+def ocr_image(image: str | bytes) -> str:
+    """OCR one image (file path or encoded image bytes); low-confidence lines are dropped."""
+    results = _get_ocr_reader().readtext(image)
+    lines = [str(r[1]) for r in results if float(r[2]) > 0.3]
+    return "\n".join(lines).strip()
+
+
 class PdfDocument(DocumentFile):
     def read_blocks(self) -> list[Block]:
         from pypdf import PdfReader
 
         reader = PdfReader(str(self.path))
         blocks: list[Block] = []
-        for index, page in enumerate(reader.pages):
+        # Page numbers are 1-based, as printed in the document.
+        for number, page in enumerate(reader.pages, start=1):
             text = (page.extract_text() or "").strip()
+            if not text:
+                # No text layer (e.g. a scanned page): OCR the embedded images.
+                text = self._ocr_page(page, number)
             if text:
-                blocks.append(Block(text=text, page=index))
+                blocks.append(Block(text=text, page=number))
         return blocks
+
+    def _ocr_page(self, page: Any, number: int) -> str:
+        texts: list[str] = []
+        try:
+            images = list(page.images)
+        except Exception as err:  # unsupported image encoding, broken stream...
+            print(f"[ocr] {self.filename} p.{number}: cannot extract images ({err})")
+            return ""
+        for image in images:
+            try:
+                text = ocr_image(image.data)
+            except Exception as err:
+                print(f"[ocr] {self.filename} p.{number}: OCR failed ({err})")
+                continue
+            if text:
+                texts.append(text)
+        return "\n".join(texts).strip()
 
 
 class ImageDocument(DocumentFile):
-    _reader: Any = None  # easyocr.Reader instance (no type stubs shipped)
-    _lock = threading.Lock()
-
-    @staticmethod
-    def _get_reader() -> Any:
-        """Lazily load the shared EasyOCR engine (hu + en), once even under concurrency."""
-        if ImageDocument._reader is None:
-            with ImageDocument._lock:
-                if ImageDocument._reader is None:
-                    import easyocr
-
-                    print("[ocr] loading EasyOCR models (hu+en) ...")
-                    ImageDocument._reader = easyocr.Reader(["hu", "en"], gpu=(EMBEDDING_DEVICE == "cuda"))
-                    print("[ocr] ready.")
-        return ImageDocument._reader
-
     def read_blocks(self) -> list[Block]:
-        reader = self._get_reader()
-        results = reader.readtext(str(self.path))
-        lines = [str(r[1]) for r in results if float(r[2]) > 0.3]
-        text = "\n".join(lines).strip()
+        text = ocr_image(str(self.path))
         return [Block(text=text)] if text else []
 
 

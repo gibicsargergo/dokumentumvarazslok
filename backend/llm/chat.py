@@ -26,9 +26,9 @@ def build_context_string(hits: List[Dict[str, Any]]) -> str:
     context_blocks = []
     for h in hits:
         page_info = f" (oldal: {h['page']})" if h.get("page") is not None else ""
-        block = f"--- Dokumentum: {h['title']}{page_info} ---\\n{h['text']}"
+        block = f"--- Dokumentum: {h['title']}{page_info} ---\n{h['text']}"
         context_blocks.append(block)
-    return "\\n\\n".join(context_blocks)
+    return "\n\n".join(context_blocks)
 
 async def stream_rag_response(query: str, hits: List[Dict[str, Any]]) -> AsyncGenerator[str, None]:
     '''Lefuttatja az LLM hívást és tokenenként adja vissza a választ.'''

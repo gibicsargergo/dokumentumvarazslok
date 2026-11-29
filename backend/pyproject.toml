@@ -6,12 +6,18 @@ requires-python = ">=3.10"
 dependencies = [
     "argon2-cffi>=25.1.0",
     "chromadb>=0.5.0",
+    "easyocr>=1.7.0",
     "fastapi>=0.162.5",
     "numpy>=1.24.0",
+    "openai>=1.0.0",
+    "pillow>=10.0.0",
     "pypdf>=4.0.0",
+    "python-multipart>=0.0.20",
     "rank-bm25>=0.2.2",
     "rapidfuzz>=3.6.0",
     "sentence-transformers>=3.0.0",
+    "uvicorn>=0.30.0",
+    "websockets>=13.0",
 ]
 
 [dependency-groups]
