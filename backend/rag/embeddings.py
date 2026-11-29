@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -12,20 +13,27 @@ from .config import EMBEDDING_DEVICE, EMBEDDING_MODEL, QUERY_INSTRUCTION
 
 class Embedder:
     _model: SentenceTransformer | None = None
+    _lock = threading.Lock()
 
     @staticmethod
     def get_model() -> SentenceTransformer:
-        """Load the model once and reuse it across calls. Picks cuda if it can"""
+        """Load the model once and reuse it across calls. Picks cuda if it can.
+
+        Thread-safe (double-checked locking): concurrent first requests wait
+        for a single load instead of each loading their own copy.
+        """
         if Embedder._model is not None:
             return Embedder._model
 
-        if EMBEDDING_DEVICE != "cuda":
-            os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
-        from sentence_transformers import SentenceTransformer
+        with Embedder._lock:
+            if Embedder._model is None:
+                if EMBEDDING_DEVICE != "cuda":
+                    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+                from sentence_transformers import SentenceTransformer
 
-        print(f"[embeddings] loading '{EMBEDDING_MODEL}' on {EMBEDDING_DEVICE} ...")
-        Embedder._model = SentenceTransformer(EMBEDDING_MODEL, device=EMBEDDING_DEVICE)
-        print("[embeddings] ready.")
+                print(f"[embeddings] loading '{EMBEDDING_MODEL}' on {EMBEDDING_DEVICE} ...")
+                Embedder._model = SentenceTransformer(EMBEDDING_MODEL, device=EMBEDDING_DEVICE)
+                print("[embeddings] ready.")
         return Embedder._model
 
     @staticmethod

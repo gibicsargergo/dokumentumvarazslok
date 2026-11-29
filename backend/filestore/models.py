@@ -22,6 +22,7 @@ class StoredFile:
     path: Path
     is_private: bool = False  # private files are visible only to the uploader and admins
     index_id: str | None = None  # id of the file's entry in the search index, if any
+    chunk_count: int = 0  # chunks in the search index, recorded at indexing time
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-friendly representation (ISO date, list labels, str path)."""

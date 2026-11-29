@@ -3,7 +3,6 @@ from pathlib import Path
 
 # --- Paths ---------------------------------------------------------------
 BACKEND_ROOT = Path(__file__).resolve().parent.parent   # -> backend/
-STORAGE_DIR = BACKEND_ROOT / "storage"                  # raw uploaded files
 CHROMA_DIR = BACKEND_ROOT / "chroma_data"               # persistent ChromaDB
 
 # --- Embeddings ----------------------------------------------------------

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import abc
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -60,16 +61,19 @@ class PdfDocument(DocumentFile):
 
 class ImageDocument(DocumentFile):
     _reader: Any = None  # easyocr.Reader instance (no type stubs shipped)
+    _lock = threading.Lock()
 
     @staticmethod
     def _get_reader() -> Any:
-        """Lazily load the shared EasyOCR engine (hu + en)."""
+        """Lazily load the shared EasyOCR engine (hu + en), once even under concurrency."""
         if ImageDocument._reader is None:
-            import easyocr
+            with ImageDocument._lock:
+                if ImageDocument._reader is None:
+                    import easyocr
 
-            print("[ocr] loading EasyOCR models (hu+en) ...")
-            ImageDocument._reader = easyocr.Reader(["hu", "en"], gpu=(EMBEDDING_DEVICE == "cuda"))
-            print("[ocr] ready.")
+                    print("[ocr] loading EasyOCR models (hu+en) ...")
+                    ImageDocument._reader = easyocr.Reader(["hu", "en"], gpu=(EMBEDDING_DEVICE == "cuda"))
+                    print("[ocr] ready.")
         return ImageDocument._reader
 
     def read_blocks(self) -> list[Block]:

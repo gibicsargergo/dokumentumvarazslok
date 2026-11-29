@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shutil
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +17,6 @@ from .config import (
     RERANK_WEIGHTS,
     RETURN_K,
     SCORE_CLIFF_RATIO,
-    STORAGE_DIR,
     TOP_K_CANDIDATES,
 )
 from .document_file import DocumentFile, load
@@ -27,14 +25,17 @@ from .reranker import Reranker
 
 
 class KnowledgeBase:
+    """Search index over document chunks (ChromaDB).
+
+    It stores chunks, vectors and metadata only; the original files live in
+    the FileStore and are referenced by path in each chunk's ``source``.
+    """
+
     def __init__(
         self,
-        storage_dir: Path | str = STORAGE_DIR,
         chroma_dir: Path | str = CHROMA_DIR,
         collection_name: str = COLLECTION_NAME,
     ) -> None:
-        self.storage = Path(storage_dir)
-        self.storage.mkdir(parents=True, exist_ok=True)
         self.chroma_path = Path(chroma_dir)
 
         self.client = chromadb.PersistentClient(path=str(self.chroma_path))
@@ -55,16 +56,17 @@ class KnowledgeBase:
         uploader_id: str,
         is_private: bool = False,
     ) -> dict:
-        """Ingest one file: copy it to storage, extract, chunk, embed, store.
+        """Ingest one file: extract, chunk, embed, store.
 
+        The file itself is not copied: it stays where the caller (the
+        FileStore) put it, and every chunk's ``source`` metadata points there.
+        Deleting the file is likewise the caller's job (see :meth:`delete`).
         *uploader_id* and *is_private* are copied onto every chunk so that
         :meth:`search` can hide private documents from other users.
         """
-        src = Path(path)
+        src = Path(path).resolve()
         doc: DocumentFile = load(src)  # raises on unsupported extension
         doc_id = uuid.uuid4().hex
-        dest = self.storage / f"{doc_id}{src.suffix.lower()}"
-        shutil.copyfile(str(src), dest)
 
         chunks = sliding_window(doc.read_blocks(), CHUNK_SIZE, CHUNK_OVERLAP)
         now = datetime.now(UTC).isoformat()
@@ -81,7 +83,7 @@ class KnowledgeBase:
                     "page_start": -1 if page_start is None else int(page_start),
                     "page_end": -1 if page_end is None else int(page_end),
                     "chunk_index": idx,
-                    "source": str(dest),
+                    "source": str(src),
                     "filename": doc.filename,
                     "created_at": now,
                     "uploader_id": uploader_id,
@@ -90,7 +92,6 @@ class KnowledgeBase:
             )
 
         if not texts:
-            dest.unlink(missing_ok=True)
             return {"id": doc_id, "chunks": 0}
 
         vectors = Embedder.embed_texts(texts)
@@ -145,13 +146,15 @@ class KnowledgeBase:
 
     # -- read ------------------------------------------------------------
     def delete(self, doc_id: str) -> int:
-        """Remove every chunk belonging to *doc_id* plus its stored file."""
+        """Remove every chunk belonging to *doc_id*; returns the chunk count.
+
+        Only the index is touched. The original file belongs to the FileStore,
+        whose ``delete()`` removes it from disk.
+        """
         existing = self.collection.get(where={"doc_id": doc_id})
         ids = existing.get("ids", [])
         if ids:
             self.collection.delete(ids=ids)
-        for file in self.storage.glob(f"{doc_id}*"):
-            file.unlink(missing_ok=True)
         return len(ids)
 
     def list_documents(self) -> list[dict]:
