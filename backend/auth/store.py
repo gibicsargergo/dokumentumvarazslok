@@ -145,6 +145,21 @@ class AuthStore:
                 (token_hash,),
             )
 
+    def delete_expired_sessions(self, now: datetime) -> int:
+        """Remove every session that expired before *now*; returns how many."""
+        with _connect() as conn:
+            expired = [
+                (row["token_hash"],)
+                for row in conn.execute(
+                    "SELECT token_hash, expires_at FROM sessions"
+                ).fetchall()
+                if datetime.fromisoformat(row["expires_at"]) <= now
+            ]
+            conn.executemany(
+                "DELETE FROM sessions WHERE token_hash = ?", expired
+            )
+        return len(expired)
+
     def set_user_role(self, user_id: str, role: Role) -> bool:
         if role not in ("user", "admin"):
             raise ValueError("Invalid role")

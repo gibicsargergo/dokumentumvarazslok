@@ -60,10 +60,10 @@ export const authApi = {
         );
     },
 
-    // The backend returns { token, user } (and sets the session cookie); the
-    // cookie carries the session, so only the user is used.
+    // The backend returns { user } and sets the HttpOnly session cookie, which
+    // carries the session; the token itself is never exposed to scripts.
     login(data: LoginRequest): Promise<User> {
-        return request<{ token: string; user: User }>('/login', {
+        return request<{ user: User }>('/login', {
             method: 'POST',
             body: JSON.stringify(data),
         }).then((data) => data.user);

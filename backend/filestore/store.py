@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import sqlite3
 import uuid
 from collections.abc import Callable, Generator, Iterable, Sequence
@@ -10,9 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
 
-from .config import ALLOWED_EXTENSIONS, DB_NAME, STORAGE_DIR
+from .config import ALLOWED_EXTENSIONS, DB_NAME, MAX_UPLOAD_BYTES, STORAGE_DIR
 from .models import StoredFile
 from .permissions import Actor, PermissionDenied, can_delete, can_edit
+from .validation import HEADER_SIZE, content_matches_extension
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS files (
@@ -69,7 +69,21 @@ class FileStoreError(LookupError):
 
 
 class UnsupportedFileType(ValueError):
-    """Raised when a file's extension is not in ``ALLOWED_EXTENSIONS``."""
+    """Raised when a file's extension is not allowed or its content does not match it."""
+
+
+class FileTooLarge(ValueError):
+    """Raised when a file exceeds the store's size limit."""
+
+
+def _copy_limited(src: BinaryIO, dst: BinaryIO, limit: int) -> None:
+    """Copy *src* to *dst*, raising :class:`FileTooLarge` once *limit* bytes are passed."""
+    written = 0
+    while chunk := src.read(1024 * 1024):
+        written += len(chunk)
+        if written > limit:
+            raise FileTooLarge(f"file exceeds the {limit // (1024 * 1024)} MB limit")
+        dst.write(chunk)
 
 
 def normalize_labels(labels: Iterable[str]) -> tuple[str, ...]:
@@ -99,7 +113,9 @@ class FileStore:
         self,
         root: Path | str = STORAGE_DIR,
         db_path: Path | str | None = None,
+        max_bytes: int = MAX_UPLOAD_BYTES,
     ) -> None:
+        self.max_bytes = max_bytes
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.db_path = Path(db_path) if db_path is not None else self.root / DB_NAME
@@ -237,12 +253,19 @@ class FileStore:
         dest = self._blob_path(file_id, extension)
         tmp = dest.with_name(dest.name + ".part")
         try:
-            if src_path is not None:
-                shutil.copyfile(src_path, tmp)
-            else:
-                assert not isinstance(source, (str, Path))
-                with tmp.open("wb") as out:
-                    shutil.copyfileobj(source, out)
+            with tmp.open("wb") as out:
+                if src_path is not None:
+                    with src_path.open("rb") as src:
+                        _copy_limited(src, out, self.max_bytes)
+                else:
+                    assert not isinstance(source, (str, Path))
+                    _copy_limited(source, out, self.max_bytes)
+            with tmp.open("rb") as written:
+                header = written.read(HEADER_SIZE)
+            if not content_matches_extension(extension, header):
+                raise UnsupportedFileType(
+                    f"the content of '{filename}' does not match its {extension} extension"
+                )
             os.replace(tmp, dest)
         except BaseException:
             tmp.unlink(missing_ok=True)

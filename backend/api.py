@@ -1,7 +1,7 @@
 import json
-import shutil
+import logging
+import os
 import sys
-import tempfile
 from pathlib import Path
 from typing import Annotated, Any, List, Literal, Optional
 
@@ -11,6 +11,7 @@ from fastapi import (
     File,
     Form,
     Query,
+    Request,
     WebSocket,
     WebSocketDisconnect,
     HTTPException,
@@ -22,11 +23,11 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from filestore import Actor, FileStore, StoredFile, UnsupportedFileType, can_delete
+from filestore import Actor, FileStore, FileTooLarge, StoredFile, UnsupportedFileType
 from rag import KnowledgeBase
 from llm import stream_rag_response
 from stats import Mode, QueryHit, StatsStore
@@ -36,6 +37,9 @@ from stats.config import DEFAULT_MONTHS
 from auth.store import AuthStore
 from auth.service import AuthService, EmailAlreadyExistsError, InvalidCredentialsError
 from auth.models import User
+from auth.throttle import LoginThrottle
+
+logger = logging.getLogger("kb.api")
 
 app = FastAPI(
     title="Knowledge Base API",
@@ -46,6 +50,39 @@ kb = KnowledgeBase()
 auth_store = AuthStore()
 auth_service = AuthService(auth_store)
 stats = StatsStore()
+login_throttle = LoginThrottle()
+
+# --- Bemeneti korlátok -------------------------------------------------------
+MAX_QUERY_LENGTH = 1000      # keresőkérdés / chat üzenet karakterben
+MAX_TITLE_LENGTH = 200
+MAX_CATEGORY_LENGTH = 100
+MAX_TAG_LENGTH = 50
+MAX_TAGS = 20
+
+# Böngészős origin-ek, ahonnan a chat websocket megnyitható (Cross-Site
+# WebSocket Hijacking ellen). Vesszővel elválasztva felülírható.
+ALLOWED_ORIGINS = {
+    o.strip().rstrip("/")
+    for o in os.environ.get(
+        "KB_ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,"
+        "http://localhost:4173,http://127.0.0.1:4173",
+    ).split(",")
+    if o.strip()
+}
+
+Title = Annotated[str, Field(max_length=MAX_TITLE_LENGTH)]
+Category = Annotated[str, Field(max_length=MAX_CATEGORY_LENGTH)]
+Tag = Annotated[str, Field(max_length=MAX_TAG_LENGTH)]
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    '''Böngészős biztonsági fejlécek minden válaszon.'''
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
 
 class RegisterRequest(BaseModel):
     email: str
@@ -61,7 +98,8 @@ class UserResponse(BaseModel):
     role: str
 
 class LoginResponse(BaseModel):
-    token: str
+    # A munkamenet-token csak HttpOnly sütiben megy ki, a törzsben nem,
+    # így egy esetleges XSS sem tudja kiolvasni.
     user: UserResponse
       
 files = FileStore()
@@ -103,8 +141,8 @@ def log_query(user_id: Optional[str], mode: Mode, query: str, hits: list[dict[st
                 for i, h in enumerate(hits)
             ],
         )
-    except Exception as err:
-        print(f"[stats] naplózási hiba: {err}")
+    except Exception:
+        logger.exception("[stats] naplózási hiba")
         return None
 
 def record_answer(query_id: Optional[int], *, answer: Optional[str] = None, error: Optional[str] = None) -> None:
@@ -113,12 +151,12 @@ def record_answer(query_id: Optional[int], *, answer: Optional[str] = None, erro
         return
     try:
         stats.record_answer(query_id, answer=answer, error=error)
-    except Exception as err:
-        print(f"[stats] naplózási hiba: {err}")
+    except Exception:
+        logger.exception("[stats] naplózási hiba")
 
 class SearchRequest(BaseModel):
-    query: str
-    k: Optional[int] = 5
+    query: str = Field(min_length=1, max_length=MAX_QUERY_LENGTH)
+    k: int = Field(5, ge=1, le=10)
 
 class SearchHitResponse(BaseModel):
     text: str
@@ -140,9 +178,9 @@ class DeleteRequest(BaseModel):
     file_id: str
 
 class UpdateDocumentRequest(BaseModel):
-    title: Optional[str] = None
-    category: Optional[str] = None
-    tags: Optional[List[str]] = None
+    title: Optional[Title] = None
+    category: Optional[Category] = None
+    tags: Optional[List[Tag]] = Field(None, max_length=MAX_TAGS)
     is_private: Optional[bool] = None
 
 def _extract_token(session_token: Optional[str], authorization: Optional[str]) -> Optional[str]:
@@ -178,15 +216,6 @@ def get_current_user(
 
     return user
 
-def get_optional_current_user(
-    session_token: Optional[str] = Cookie(None),
-    authorization: Optional[str] = Header(None)
-) -> Optional[User]:
-    token = _extract_token(session_token, authorization)
-    if not token:
-        return None
-    return auth_service.get_current_user(token)
-
 @app.post("/auth/register", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 def register(request: RegisterRequest):
     '''
@@ -207,26 +236,47 @@ def register(request: RegisterRequest):
         )
 
 @app.post("/auth/login", response_model=LoginResponse)
-def login(request: LoginRequest, response: Response):
+def login(request: LoginRequest, response: Response, http_request: Request):
     '''
         Bejelentkezés regisztrált felhasználóval.
+        Túl sok sikertelen próbálkozás után az e-mail címet és az IP-címet
+        is ideiglenesen letiltja (brute force védelem).
     '''
+    client_ip = http_request.client.host if http_request.client else "unknown"
+    keys = (f"email:{request.email.strip().lower()}", f"ip:{client_ip}")
+
+    retry_after = login_throttle.retry_after(*keys)
+    if retry_after:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Túl sok sikertelen bejelentkezési kísérlet. Próbáld újra később.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     try:
         user = auth_service.login(request.email, request.password)
-        token = auth_service.create_session(user)
-
-        # Süti beállítása a böngészős kliens védelméhez
-        response.set_cookie(key="session_token", value=token, httponly=True)
-
-        return LoginResponse(
-            token=token,
-            user = UserResponse(id=user.id, email=user.email, role=user.role)
-        )
     except InvalidCredentialsError:
+        login_throttle.record_failure(*keys)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Érvénytelen e-mail cím vagy jelszó."
         )
+
+    login_throttle.reset(keys[0])
+    token = auth_service.create_session(user)
+
+    # A token csak HttpOnly sütiben megy ki; HTTPS esetén Secure jelzővel.
+    response.set_cookie(
+        key="session_token",
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=http_request.url.scheme == "https",
+    )
+
+    return LoginResponse(
+        user=UserResponse(id=user.id, email=user.email, role=user.role)
+    )
 
 @app.get("/auth/me", response_model=UserResponse)
 def get_me(current_user: User = Depends(get_current_user)):
@@ -270,9 +320,9 @@ class SearchStatsResponse(BaseModel):
 @app.post("/add")
 def add_document(
     file: UploadFile = File(...),
-    title: Optional[str] = Form(None),
-    category: Optional[str] = Form(None),
-    tags: Optional[str] = Form(None),
+    title: Optional[str] = Form(None, max_length=MAX_TITLE_LENGTH),
+    category: Optional[str] = Form(None, max_length=MAX_CATEGORY_LENGTH),
+    tags: Optional[str] = Form(None, max_length=MAX_TAGS * (MAX_TAG_LENGTH + 2)),
     is_private: bool = Form(False),
     current_user: User = Depends(get_current_user)
 ):
@@ -280,11 +330,18 @@ def add_document(
         Új fájl feltöltése: az eredeti fájl és metaadatai a FileStore-ba kerülnek,
         majd a kb.add() kinyeri a szöveget (OCR-rel), chunkol és beágyaz.
         Ha az indexelés nem sikerül, a fájl ettől még tárolva marad.
+        A FileStore elutasítja a túl nagy fájlt és azt, aminek a tartalma
+        nem egyezik a kiterjesztésével.
     '''
     if not file.filename:
         raise HTTPException(status_code=400, detail="A feltöltött fájlnak nincs neve.")
-    
+
     tags_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else []
+    if len(tags_list) > MAX_TAGS or any(len(t) > MAX_TAG_LENGTH for t in tags_list):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Legfeljebb {MAX_TAGS} címke adható meg, egyenként legfeljebb {MAX_TAG_LENGTH} karakter.",
+        )
 
     # 1) Eredeti fájl + metaadatok mentése
     try:
@@ -299,6 +356,8 @@ def add_document(
         )
     except UnsupportedFileType as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except FileTooLarge as e:
+        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(e))
 
     # 2) Szövegkinyerés + indexelés
     try:
@@ -310,11 +369,12 @@ def add_document(
             uploader_id=stored.uploader_id,
             is_private=stored.is_private,
         )
-    except Exception as e:
+    except Exception:
+        logger.exception("Indexelési hiba: %s", stored.id)
         return {
             "status": "stored",
             "indexed": False,
-            "error": f"Hiba a fájl feldolgozásakor: {str(e)}",
+            "error": "Hiba a fájl feldolgozásakor.",
             "chunks_created": 0,
             "file": file_response(stored),
         }
@@ -332,18 +392,17 @@ def add_document(
 @app.post("/search", response_model=List[SearchHitResponse])
 def search_chunks(
     request: SearchRequest,
-    current_user: Optional[User] = Depends(get_optional_current_user)
+    current_user: User = Depends(get_current_user)
 ):
     '''
         Keresés a tudástárban koszinusz hasonlóság, BM25 és Fuzzy matching reranking alapján.
-        Dokumentumok láthatósága:
-        - Nem bejelentkezett felhasználó: csak publikus dokumentumok.
-        - Bejelentkezett felhasználó: publikus + saját dokumentumok.
+        Bejelentkezést igényel. Dokumentumok láthatósága:
+        - Felhasználó: publikus + saját dokumentumok.
         - Adminisztrátor: az összes dokumentum.
     '''
-    viewer_id = current_user.id if current_user else None
-    see_all = (current_user.role == "admin") if current_user else False
-    
+    viewer_id = current_user.id
+    see_all = current_user.role == "admin"
+
     try:
         results = kb.search(
             query=request.query,
@@ -351,8 +410,9 @@ def search_chunks(
             viewer_id=viewer_id,
             see_all=see_all
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Keresési hiba: {str(e)}")
+    except Exception:
+        logger.exception("Keresési hiba")
+        raise HTTPException(status_code=500, detail="Keresési hiba történt.")
     attach_file_ids(results)
     log_query(viewer_id, "search", request.query, results)
     return results
@@ -536,9 +596,19 @@ async def websocket_chat(websocket: WebSocket):
     '''
         WebSocket endpoint az LLM streaming kommunikációhoz.
     '''
+    # A böngésző a sütit idegen oldalról nyitott websocketen is elküldi, ezért
+    # csak engedélyezett origin-ről fogadunk kapcsolatot. Origin nélkül
+    # (nem böngészős kliens) nincs mit eltéríteni, a süti így is kell.
+    origin = websocket.headers.get("origin")
+    if origin is not None and origin.rstrip("/") not in ALLOWED_ORIGINS:
+        logger.warning("Elutasított websocket origin: %s", origin)
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     await websocket.accept()
 
-    token = websocket.query_params.get("token") or websocket.cookies.get("session_token")
+    # A token csak sütiből jöhet: URL-ben naplókba és előzményekbe kerülne.
+    token = websocket.cookies.get("session_token")
     user = await run_in_threadpool(auth_service.get_current_user, token) if token else None
     if user is None:
         await websocket.send_text(json.dumps({"type": "error", "message": "Bejelentkezés szükséges."}))
@@ -558,6 +628,13 @@ async def websocket_chat(websocket: WebSocket):
 
             # Üres bemenetek figyelmen kívül hagyása
             if not user_query.strip():
+                continue
+
+            if len(user_query) > MAX_QUERY_LENGTH:
+                await websocket.send_text(json.dumps({
+                    "type": "error",
+                    "message": f"A kérdés legfeljebb {MAX_QUERY_LENGTH} karakter lehet.",
+                }))
                 continue
 
             query_id: Optional[int] = None
@@ -606,11 +683,16 @@ async def websocket_chat(websocket: WebSocket):
                 )
                 raise
             except Exception as err:
+                logger.exception("Chat hiba")
                 await run_in_threadpool(
                     record_answer, query_id,
                     answer="".join(answer_parts) or None, error=str(err),
                 )
-                # Ha belső hiba történik nem szakítjuk meg a Websocketet
-                await websocket.send_text(json.dumps({"type": "error", "message": str(err)}))
+                # Ha belső hiba történik nem szakítjuk meg a Websocketet; a
+                # részletek csak a szervernaplóba kerülnek, a kliens nem látja őket.
+                await websocket.send_text(json.dumps({
+                    "type": "error",
+                    "message": "Hiba történt a válasz előállításakor.",
+                }))
     except WebSocketDisconnect:
         print("WebSocket kapcsolat bontva.")
